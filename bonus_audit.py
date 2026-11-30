@@ -32,7 +32,8 @@ from pathlib import Path
 URL = "https://www.perplexity.ai/rest/billing/credits?version=2.18&source=default"
 HELP_URL = "https://www.perplexity.ai/help-center/en/articles/13838041-how-credits-work-on-perplexity"
 BONUS_TYPES = {"promotional", "promo", "bonus", "signup", "sign_up", "onboarding"}
-TS_KEYS_GRANTED = ("granted_at_ts", "created_at_ts", "start_ts", "starts_at_ts", "created_ts", "grant_ts")
+# The live endpoint reports a grant's start as effective_at_ts; the rest are fallbacks.
+TS_KEYS_GRANTED = ("effective_at_ts", "granted_at_ts", "created_at_ts", "start_ts", "starts_at_ts", "created_ts", "grant_ts")
 TS_KEYS_EXPIRES = ("expires_at_ts", "expiry_ts", "expires_ts", "end_ts", "ends_at_ts")
 
 
@@ -41,6 +42,16 @@ def num(v) -> float:
         return float(v or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def fmt_credits(v) -> str:
+    """Whole amounts print as before (10000); fractional ones keep their value
+    (0.346 -> 0.35, 0.004 -> 0.004) instead of rounding down to 0."""
+    v = num(v)
+    if v.is_integer():
+        return f"{v:.0f}"
+    s = f"{v:.2f}"
+    return s if float(s) != 0 else f"{v:.2g}"
 
 
 def first(d: dict, keys, default=None):
@@ -122,8 +133,8 @@ def audit(data: dict, expect: int, now: float) -> tuple[bool, str, list[dict]]:
     for g in grants:
         exp = g["expires_ts"]
         status = "active" if not exp or exp > now else "EXPIRED"
-        rem = "" if g["remaining"] is None else f", remaining {g['remaining']:.0f}"
-        lines.append(f"  - {g['type'] or '?':<12} {g['amount']:>8.0f} credits{rem}  granted {fmt_ts(g['granted_ts'])}  expires {fmt_ts(exp)}  [{status}]")
+        rem = "" if g["remaining"] is None else f", remaining {fmt_credits(g['remaining'])}"
+        lines.append(f"  - {g['type'] or '?':<12} {fmt_credits(g['amount']):>8} credits{rem}  granted {fmt_ts(g['granted_ts'])}  expires {fmt_ts(exp)}  [{status}]")
 
     sub = data.get("subscription") or data.get("plan") or {}
     tier = first(data, ("subscription_tier", "tier", "plan_name"), None) or (sub.get("tier") if isinstance(sub, dict) else None)
@@ -131,15 +142,15 @@ def audit(data: dict, expect: int, now: float) -> tuple[bool, str, list[dict]]:
         lines.append(f"Plan reported by endpoint: {tier}")
     if data.get("renewal_date_ts"):
         lines.append(f"Renewal: {fmt_ts(data['renewal_date_ts'])}")
-    lines.append(f"Total usage recorded: {num(data.get('total_usage_cents')):.0f} credits")
+    lines.append(f"Total usage recorded: {fmt_credits(data.get('total_usage_cents'))} credits")
 
     if not bonus:
         return False, "\n".join(lines) + f"\n\nVERDICT: no promotional/bonus grant exists on this account (expected {expect:,}).", grants
     active = [g for g in bonus if not g["expires_ts"] or g["expires_ts"] > now]
     total = sum(g["amount"] for g in bonus)
     if active:
-        return True, "\n".join(lines) + f"\n\nVERDICT: bonus grant present ({total:.0f} credits, active).", grants
-    return False, "\n".join(lines) + f"\n\nVERDICT: bonus grant of {total:.0f} credits was issued but has EXPIRED (30-day window).", grants
+        return True, "\n".join(lines) + f"\n\nVERDICT: bonus grant present ({fmt_credits(total)} credits, active).", grants
+    return False, "\n".join(lines) + f"\n\nVERDICT: bonus grant of {fmt_credits(total)} credits was issued but has EXPIRED (30-day window).", grants
 
 
 def draft_ticket(email: str, expect: int, report: str, grants: list[dict]) -> str:
