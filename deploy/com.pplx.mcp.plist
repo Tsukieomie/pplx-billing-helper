@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.pplx.mcp</string>
+  <key>ProgramArguments</key><array>
+    <string>__HOME__/pplx-billing-helper/.venv/bin/python</string>
+    <string>__HOME__/pplx-billing-helper/mcp_server.py</string>
+  </array>
+  <key>WorkingDirectory</key><string>__HOME__/pplx-billing-helper</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>__HOME__/Library/Logs/pplx-mcp.log</string>
+  <key>StandardErrorPath</key><string>__HOME__/Library/Logs/pplx-mcp.log</string>
+</dict></plist>

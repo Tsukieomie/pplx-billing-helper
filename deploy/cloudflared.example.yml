@@ -1,0 +1,7 @@
+# Copy to ~/.cloudflared/pplx-mcp.yml. Replace <TUNNEL-UUID> and the hostname.
+tunnel: <TUNNEL-UUID>
+credentials-file: /Users/YOU/.cloudflared/<TUNNEL-UUID>.json
+ingress:
+  - hostname: pplx-mcp.example.com
+    service: http://127.0.0.1:8765
+  - service: http_status:404

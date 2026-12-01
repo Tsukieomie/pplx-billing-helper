@@ -8,9 +8,11 @@ authenticated with your existing browser session cookie. Nothing is written.
 Cookie resolution order:
   1. $PERPLEXITY_COOKIE        full "Cookie:" header value
   2. $PERPLEXITY_SESSION_TOKEN bare session-token value
-  3. Chrome / Safari / Firefox cookies for www.perplexity.ai (via browser-cookie3)
+  3. Chrome cookies for perplexity.ai via rookiepy (macOS), then browser-cookie3
+     (Chrome / Safari / Firefox / Brave / Edge) as a fallback
 
-Exit code 0 = ok, 2 = not logged in, 1 = other error.
+Exit code 0 = ok, 2 = not logged in, 3 = low balance, 1 = other error.
+The cookie is never printed or returned; only balances leave this module.
 """
 from __future__ import annotations
 
@@ -30,11 +32,31 @@ SESSION_COOKIE_NAMES = (
 )
 
 
-def resolve_cookie() -> str | None:
-    if os.getenv("PERPLEXITY_COOKIE"):
-        return os.environ["PERPLEXITY_COOKIE"]
-    if os.getenv("PERPLEXITY_SESSION_TOKEN"):
-        return f"{SESSION_COOKIE_NAMES[0]}={os.environ['PERPLEXITY_SESSION_TOKEN']}"
+class NotLoggedIn(RuntimeError):
+    """No usable perplexity.ai session (missing or rejected cookie)."""
+
+
+def _keep(name: str) -> bool:
+    return name in SESSION_COOKIE_NAMES or name.startswith("__Secure")
+
+
+def _cookie_from_rookiepy() -> str | None:
+    try:
+        import rookiepy  # type: ignore
+    except ImportError:
+        return None
+    for loader in (rookiepy.chrome, rookiepy.brave, rookiepy.edge, rookiepy.firefox, rookiepy.safari):
+        try:
+            cookies = loader(["perplexity.ai"])
+        except Exception:
+            continue
+        pairs = [f"{c['name']}={c['value']}" for c in cookies if _keep(c["name"])]
+        if pairs:
+            return "; ".join(pairs)
+    return None
+
+
+def _cookie_from_browser_cookie3() -> str | None:
     try:
         import browser_cookie3  # type: ignore
     except ImportError:
@@ -45,10 +67,18 @@ def resolve_cookie() -> str | None:
             jar = loader(domain_name="perplexity.ai")
         except Exception:
             continue
-        pairs = [f"{c.name}={c.value}" for c in jar if c.name in SESSION_COOKIE_NAMES or c.name.startswith("__Secure")]
+        pairs = [f"{c.name}={c.value}" for c in jar if _keep(c.name)]
         if pairs:
             return "; ".join(pairs)
     return None
+
+
+def resolve_cookie() -> str | None:
+    if os.getenv("PERPLEXITY_COOKIE"):
+        return os.environ["PERPLEXITY_COOKIE"]
+    if os.getenv("PERPLEXITY_SESSION_TOKEN"):
+        return f"{SESSION_COOKIE_NAMES[0]}={os.environ['PERPLEXITY_SESSION_TOKEN']}"
+    return _cookie_from_rookiepy() or _cookie_from_browser_cookie3()
 
 
 def cents(v) -> float:
@@ -58,13 +88,11 @@ def cents(v) -> float:
         return 0.0
 
 
-def main() -> int:
+def fetch_raw() -> dict:
     cookie = resolve_cookie()
     if not cookie:
-        print("No Perplexity session cookie found. Sign in at perplexity.ai in Chrome/Safari, "
-              "or export PERPLEXITY_COOKIE / PERPLEXITY_SESSION_TOKEN.", file=sys.stderr)
-        return 2
-
+        raise NotLoggedIn("No Perplexity session cookie found. Sign in at perplexity.ai in Chrome "
+                          "(and allow Keychain access to Chrome Safe Storage), or set PERPLEXITY_COOKIE.")
     r = requests.get(URL, headers={
         "Cookie": cookie,
         "Origin": "https://www.perplexity.ai",
@@ -72,15 +100,13 @@ def main() -> int:
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/128 Safari/537.36",
     }, timeout=20)
     if r.status_code in (401, 403):
-        print("Session cookie rejected — log out/in to perplexity.ai and retry.", file=sys.stderr)
-        return 2
+        raise NotLoggedIn("Session cookie rejected - log out/in to perplexity.ai in Chrome and retry.")
     r.raise_for_status()
-    data = r.json()
+    return r.json()
 
-    if "--json" in sys.argv:
-        print(json.dumps(data, indent=2))
-        return 0
 
+def summarize(data: dict) -> dict:
+    """Reduce the raw billing payload to balances only (no identifiers, no cookie)."""
     grants = data.get("credit_grants") or data.get("creditGrants") or []
     now = time.time()
     recurring = sum(cents(g.get("amount_cents")) for g in grants if g.get("type") == "recurring")
@@ -95,17 +121,40 @@ def main() -> int:
     pur_used = min(used, purchased); used -= pur_used
     promo_used = min(used, promo)
 
-    total_left = (recurring - rec_used) + (purchased - pur_used) + (promo - promo_used)
     renewal = data.get("renewal_date_ts")
-    renewal_s = time.strftime("%Y-%m-%d", time.localtime(renewal)) if renewal else "n/a"
-
-    print(f"Recurring : {recurring - rec_used:>8.0f} / {recurring:.0f}   (renews {renewal_s})")
-    print(f"Purchased : {purchased - pur_used:>8.0f} / {purchased:.0f}")
-    print(f"Bonus     : {promo - promo_used:>8.0f} / {promo:.0f}")
-    print(f"TOTAL LEFT: {total_left:>8.0f} credits")
+    total_left = (recurring - rec_used) + (purchased - pur_used) + (promo - promo_used)
     threshold = float(os.getenv("PPLX_LOW_CREDITS", "500"))
-    if total_left < threshold:
-        print(f"\nLOW: below {threshold:.0f}. Run:  python pplx_billing.py buy", file=sys.stderr)
+    return {
+        "recurring_left": recurring - rec_used, "recurring_total": recurring,
+        "purchased_left": purchased - pur_used, "purchased_total": purchased,
+        "bonus_left": promo - promo_used, "bonus_total": promo,
+        "total_left": total_left,
+        "renews": time.strftime("%Y-%m-%d", time.localtime(renewal)) if renewal else None,
+        "low": total_left < threshold, "low_threshold": threshold,
+    }
+
+
+def get_credits() -> dict:
+    """Library entry point (used by mcp_server.py)."""
+    return summarize(fetch_raw())
+
+
+def main() -> int:
+    try:
+        data = fetch_raw()
+    except NotLoggedIn as e:
+        print(e, file=sys.stderr)
+        return 2
+    if "--json" in sys.argv:
+        print(json.dumps(data, indent=2))
+        return 0
+    c = summarize(data)
+    print(f"Recurring : {c['recurring_left']:>8.0f} / {c['recurring_total']:.0f}   (renews {c['renews'] or 'n/a'})")
+    print(f"Purchased : {c['purchased_left']:>8.0f} / {c['purchased_total']:.0f}")
+    print(f"Bonus     : {c['bonus_left']:>8.0f} / {c['bonus_total']:.0f}")
+    print(f"TOTAL LEFT: {c['total_left']:>8.0f} credits")
+    if c["low"]:
+        print(f"\nLOW: below {c['low_threshold']:.0f}. Run:  python pplx_billing.py buy", file=sys.stderr)
         return 3
     return 0
 
